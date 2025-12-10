@@ -116,6 +116,17 @@ class OptimizationParams(ParamGroup):
         self.max_all_points = 6000_000
         self.exposure_compensation = False
         self.random_background = False
+        
+        # Adversarial training parameters
+        self.use_adversarial = False
+        self.adversarial_weight = 0.01
+        self.adversarial_weight_from_iter = 1000
+        self.discriminator_lr = 0.0002
+        self.gan_loss_type = "lsgan"  # "lsgan" or "vanilla"
+        self.discriminator_ndf = 64
+        self.discriminator_n_layers = 3
+        self.discriminator_update_freq = 1  # Update discriminator every N iterations
+        
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
