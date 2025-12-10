@@ -29,6 +29,7 @@ from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from scene.app_model import AppModel
 from scene.cameras import Camera
+from utils.discriminator import PatchGANDiscriminator, discriminator_loss, generator_loss
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -101,10 +102,34 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     app_model.train()
     app_model.cuda()
     
+    # Initialize discriminator for adversarial training
+    discriminator = None
+    discriminator_optimizer = None
+    if opt.use_adversarial:
+        discriminator = PatchGANDiscriminator(
+            input_channels=3,
+            ndf=opt.discriminator_ndf,
+            n_layers=opt.discriminator_n_layers
+        )
+        discriminator.train()
+        discriminator.cuda()
+        discriminator_optimizer = torch.optim.Adam(
+            discriminator.parameters(),
+            lr=opt.discriminator_lr,
+            betas=(0.5, 0.999)
+        )
+        print("Discriminator initialized for adversarial training")
+    
     if checkpoint:
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
         app_model.load_weights(scene.model_path)
+        if opt.use_adversarial and discriminator is not None:
+            # Try to load discriminator weights
+            discriminator_path = os.path.join(scene.model_path, f"discriminator_{first_iter}.pth")
+            if os.path.exists(discriminator_path):
+                discriminator.load_state_dict(torch.load(discriminator_path))
+                print(f"Loaded discriminator from {discriminator_path}")
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -117,7 +142,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_single_view_for_log = 0.0
     ema_multi_view_geo_for_log = 0.0
     ema_multi_view_pho_for_log = 0.0
-    normal_loss, geo_loss, ncc_loss = None, None, None
+    ema_adversarial_for_log = 0.0
+    normal_loss, geo_loss, ncc_loss, adversarial_loss = None, None, None, None
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
     debug_path = os.path.join(scene.model_path, "debug")
@@ -166,6 +192,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         
         # Loss
         ssim_loss = (1.0 - ssim(image, gt_image))
+        app_image = None
         if 'app_image' in render_pkg and ssim_loss < 0.5:
             app_image = render_pkg['app_image']
             Ll1 = l1_loss(app_image, gt_image)
@@ -329,8 +356,41 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             ncc_loss = ncc_weight * ncc.mean()
                             loss += ncc_loss
 
+        # Adversarial loss (Generator part)
+        if opt.use_adversarial and iteration > opt.adversarial_weight_from_iter and discriminator is not None:
+            # Use rendered image for adversarial loss
+            rendered_img = app_image if app_image is not None else image
+            rendered_img = rendered_img.clamp(0.0, 1.0)
+            
+            # Get discriminator prediction on rendered image
+            fake_pred = discriminator.predict_fake(rendered_img.unsqueeze(0))
+            adversarial_loss = opt.adversarial_weight * generator_loss(fake_pred, loss_type=opt.gan_loss_type)
+            loss += adversarial_loss
+        else:
+            adversarial_loss = None
+
         loss.backward()
         iter_end.record()
+
+        # Train discriminator
+        disc_loss = None
+        if opt.use_adversarial and iteration > opt.adversarial_weight_from_iter and discriminator is not None:
+            if iteration % opt.discriminator_update_freq == 0:
+                discriminator_optimizer.zero_grad()
+                
+                # Get rendered image
+                rendered_img = app_image if app_image is not None else image
+                rendered_img = rendered_img.clamp(0.0, 1.0).unsqueeze(0)
+                gt_img_batch = gt_image.unsqueeze(0)
+                
+                # Discriminator forward pass
+                real_pred = discriminator.predict_real(gt_img_batch)
+                fake_pred = discriminator.predict_fake(rendered_img.detach())
+                
+                # Discriminator loss
+                disc_loss = discriminator_loss(real_pred, fake_pred, loss_type=opt.gan_loss_type)
+                disc_loss.backward()
+                discriminator_optimizer.step()
 
         with torch.no_grad():
             # Progress bar
@@ -338,6 +398,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             ema_single_view_for_log = 0.4 * normal_loss.item() if normal_loss is not None else 0.0 + 0.6 * ema_single_view_for_log
             ema_multi_view_geo_for_log = 0.4 * geo_loss.item() if geo_loss is not None else 0.0 + 0.6 * ema_multi_view_geo_for_log
             ema_multi_view_pho_for_log = 0.4 * ncc_loss.item() if ncc_loss is not None else 0.0 + 0.6 * ema_multi_view_pho_for_log
+            ema_adversarial_for_log = 0.4 * adversarial_loss.item() if adversarial_loss is not None else 0.0 + 0.6 * ema_adversarial_for_log
             if iteration % 10 == 0:
                 loss_dict = {
                     "Loss": f"{ema_loss_for_log:.{5}f}",
@@ -346,16 +407,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     "Pho": f"{ema_multi_view_pho_for_log:.{5}f}",
                     "Points": f"{len(gaussians.get_xyz)}"
                 }
+                if opt.use_adversarial:
+                    loss_dict["Adv"] = f"{ema_adversarial_for_log:.{5}f}"
                 progress_bar.set_postfix(loss_dict)
                 progress_bar.update(10)
             if iteration == opt.iterations:
                 progress_bar.close()
 
             # Log and save
-            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), app_model)
+            training_report(tb_writer, iteration, Ll1, loss, l1_loss, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background), app_model, discriminator, adversarial_loss, disc_loss)
             if (iteration in saving_iterations):
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+                if opt.use_adversarial and discriminator is not None:
+                    discriminator_path = os.path.join(scene.model_path, f"discriminator_{iteration}.pth")
+                    torch.save(discriminator.state_dict(), discriminator_path)
+                    print(f"Saved discriminator to {discriminator_path}")
                     
             # Densification
             if iteration < opt.densify_until_iter:
@@ -398,8 +465,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
                 app_model.save_weights(scene.model_path, iteration)
+                if opt.use_adversarial and discriminator is not None:
+                    discriminator_path = os.path.join(scene.model_path, f"discriminator_{iteration}.pth")
+                    torch.save(discriminator.state_dict(), discriminator_path)
+                    print(f"Saved discriminator to {discriminator_path}")
     
     app_model.save_weights(scene.model_path, opt.iterations)
+    if opt.use_adversarial and discriminator is not None:
+        discriminator_path = os.path.join(scene.model_path, f"discriminator_{opt.iterations}.pth")
+        torch.save(discriminator.state_dict(), discriminator_path)
+        print(f"Saved final discriminator to {discriminator_path}")
     torch.cuda.empty_cache()
 
 def prepare_output_and_logger(args):    
@@ -425,11 +500,15 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, app_model):
+def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs, app_model, discriminator=None, adversarial_loss=None, disc_loss=None):
     if tb_writer:
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
+        if adversarial_loss is not None:
+            tb_writer.add_scalar('train_loss_patches/adversarial_loss', adversarial_loss.item(), iteration)
+        if disc_loss is not None:
+            tb_writer.add_scalar('train_loss_patches/discriminator_loss', disc_loss.item(), iteration)
 
     # Report test and samples of training set
     if iteration in testing_iterations:
